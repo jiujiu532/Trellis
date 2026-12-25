@@ -190,9 +190,18 @@ def _load_active_task_resolver(root: Path):
     return resolve_context_key
 
 
+_SHELL_OPERATORS = {";", "&", "&&", "|", "||", "(", ")", "<", ">", ">>"}
+
+
 def _extract_task_subcommands(command: str) -> list[dict[str, str]]:
     try:
-        tokens = shlex.split(command, posix=os.name != "nt")
+        lexer = shlex.shlex(
+            command,
+            posix=os.name != "nt",
+            punctuation_chars=True,
+        )
+        lexer.whitespace_split = True
+        tokens = list(lexer)
     except ValueError:
         return []
 
@@ -200,12 +209,14 @@ def _extract_task_subcommands(command: str) -> list[dict[str, str]]:
     for index, token in enumerate(tokens[:-1]):
         if Path(token.strip("\"'")).name != "task.py":
             continue
-        name = tokens[index + 1]
+        name = tokens[index + 1].strip("\"'")
         if name not in SESSION_SUBCOMMANDS:
             continue
         item = {"name": name}
         if name == "start" and index + 2 < len(tokens):
-            item["task_ref"] = tokens[index + 2].strip("\"'")
+            task_ref = tokens[index + 2].strip("\"'")
+            if task_ref and task_ref not in _SHELL_OPERATORS:
+                item["task_ref"] = task_ref
         subcommands.append(item)
     return subcommands
 

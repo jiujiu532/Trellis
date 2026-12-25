@@ -271,7 +271,8 @@ describe("Antigravity 1.6.x lifecycle hooks integration", () => {
       fs.existsSync(ticketsDir) ? fs.readdirSync(ticketsDir) : [],
     ).toEqual([]);
 
-    const startCmd = `${PYTHON_CMD} ./.trellis/scripts/task.py start ".trellis/tasks/12-26-bridge-ok"`;
+    // Chained PowerShell `;` after `task.py start <ref>` must NOT attach `;` to `task_ref`.
+    const startCmd = `${PYTHON_CMD} ./.trellis/scripts/task.py start ".trellis/tasks/12-26-bridge-ok"; Write-Output "done"`;
     const hookOut = JSON.parse(
       runHook(
         "hooks/inject-shell-session-context.py",
