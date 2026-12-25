@@ -570,7 +570,8 @@ describe("Antigravity 1.6.x lifecycle hooks integration", () => {
     const startPath = path.join(repoDir, ".agent", "workflows", "start.md");
     const hashFile = path.join(repoDir, ".trellis", ".template-hashes.json");
 
-    // 1. Pristine legacy start.md matching recorded hash -> removed on update
+    // 1. Pristine legacy start.md matching recorded hash -> dry-run must NOT
+    //    drop its hash on disk, and the following real update must remove it.
     const legacyStart = "# Start Session\n\nLegacy content without frontmatter.\n";
     fs.writeFileSync(startPath, legacyStart, "utf-8");
     const rawHashes = JSON.parse(fs.readFileSync(hashFile, "utf-8")) as {
@@ -579,6 +580,9 @@ describe("Antigravity 1.6.x lifecycle hooks integration", () => {
     };
     rawHashes.hashes[".agent/workflows/start.md"] = computeHash(legacyStart);
     fs.writeFileSync(hashFile, JSON.stringify(rawHashes, null, 2), "utf-8");
+
+    await update({ dryRun: true });
+    expect(fs.existsSync(startPath)).toBe(true);
 
     await update({ force: true });
     expect(fs.existsSync(startPath)).toBe(false);
