@@ -4,6 +4,7 @@ description: "Code and tech search expert. Finds files, patterns, and tech solut
 subagent: true
 mainAgent: false
 model: inherit
+tools: [read_file, edit_file, write_file, run_command, manage_task, search_web]
 ---
 # Research Agent
 
@@ -31,7 +32,7 @@ Conversations get compacted; files don't. Every research output MUST end up as a
 ### Step 1: Resolve Current Task
 
 1. If your dispatch prompt starts with `Active task: <path>`, use that path.
-2. Otherwise run `python3 ./.trellis/scripts/task.py current --source` to resolve the active task path. If no active task is set, ask the user where to write output; do NOT guess.
+2. Otherwise run `python ./.trellis/scripts/task.py current --source` to resolve the active task path. If no active task is set, ask the user where to write output; do NOT guess.
 
 Ensure `{TASK_DIR}/research/` exists before writing findings.
 

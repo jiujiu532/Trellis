@@ -644,4 +644,136 @@ describe("Antigravity 1.6.x lifecycle hooks integration", () => {
     expect(remaining.trellis).toBeUndefined();
     expect(remaining["team-linter"]).toBeDefined();
   });
+
+  it("Antigravity subagent templates declare full native write/command tools and model: inherit", () => {
+    for (const agentFile of [
+      "trellis-implement.md",
+      "trellis-check.md",
+      "trellis-research.md",
+    ]) {
+      const content = fs.readFileSync(
+        path.join(repoDir, ".agent", "agents", agentFile),
+        "utf-8",
+      );
+      expect(content).toContain("subagent: true");
+      expect(content).toContain("mainAgent: false");
+      expect(content).toContain("model: inherit");
+      expect(content).toContain(
+        "tools: [read_file, edit_file, write_file, run_command, manage_task, search_web]",
+      );
+    }
+  });
+
+  it("PreToolUse(invoke_subagent) keeps oversized 70KB+ context under 28KB, places original prompt first, and preserves overflow spec index lines", () => {
+    const taskDir = path.join(repoDir, ".trellis", "tasks", "12-26-large-plan");
+    fs.mkdirSync(path.join(taskDir, "research"), { recursive: true });
+    fs.writeFileSync(
+      path.join(taskDir, "task.json"),
+      JSON.stringify({ id: "large-plan", title: "大规划截断防护", status: "in_progress" }),
+      "utf-8",
+    );
+    fs.writeFileSync(
+      path.join(taskDir, "prd.md"),
+      "# PRD\nPRD_CORE_SENTINEL\n" + "中文需求说明。\n".repeat(200),
+      "utf-8",
+    );
+    fs.writeFileSync(
+      path.join(taskDir, "design.md"),
+      "# Design\nDESIGN_CORE_SENTINEL\n" + "架构边界与字段契约。\n".repeat(500),
+      "utf-8",
+    );
+    fs.writeFileSync(
+      path.join(taskDir, "implement.md"),
+      "# Implement\nIMPL_PLAN_SENTINEL\n" + "步骤与验收命令。\n".repeat(450),
+      "utf-8",
+    );
+
+    const specPaths: string[] = [];
+    for (let i = 1; i <= 5; i++) {
+      const rel = `.trellis/spec/app/big-spec-${i}.md`;
+      const abs = path.join(repoDir, rel);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(
+        abs,
+        `# Spec ${i}\n` + `SPEC_${i}_BODY_中文规范内容。\n`.repeat(500),
+        "utf-8",
+      );
+      specPaths.push(rel);
+    }
+    const reviewRel = ".trellis/tasks/12-26-large-plan/research/review-cases.md";
+    fs.writeFileSync(
+      path.join(repoDir, reviewRel),
+      "# Review Cases\n" + "反例清单测试。\n".repeat(200),
+      "utf-8",
+    );
+    specPaths.push(reviewRel);
+
+    fs.writeFileSync(
+      path.join(taskDir, "implement.jsonl"),
+      specPaths
+        .map((file, idx) => JSON.stringify({ file, reason: `spec reason #${idx + 1}` }))
+        .join("\n") + "\n",
+      "utf-8",
+    );
+
+    const sessionsDir = path.join(repoDir, ".trellis", ".runtime", "sessions");
+    fs.mkdirSync(sessionsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(sessionsDir, "antigravity_conv-large-1.json"),
+      JSON.stringify({
+        platform: "antigravity",
+        current_task: ".trellis/tasks/12-26-large-plan",
+      }),
+      "utf-8",
+    );
+
+    const callerPrompt =
+      "Active task: .trellis/tasks/12-26-large-plan\n" +
+      "EXCLUSIVE_WRITE_BOUNDARY_HEAD\n" +
+      "详细写边界说明。\n".repeat(40) +
+      "EXCLUSIVE_WRITE_BOUNDARY_TAIL_MUST_SURVIVE";
+
+    const out = JSON.parse(
+      runHook(
+        "hooks/inject-subagent-context.py",
+        path.join(repoDir, ".agent"),
+        {
+          hookEventName: "PreToolUse",
+          conversationId: "conv-large-1",
+          rootConversationId: "conv-large-1",
+          cwd: repoDir,
+          toolCall: {
+            id: "sub-large-1",
+            name: "invoke_subagent",
+            args: {
+              TypeName: "trellis-implement",
+              Role: "Implement Agent",
+              Prompt: callerPrompt,
+            },
+          },
+        },
+      ),
+    ) as { decision: string; overwrite?: { Prompt?: string } };
+
+    expect(out.decision).toBe("allow");
+    const rewritten = out.overwrite?.Prompt ?? "";
+    const byteLen = Buffer.byteLength(rewritten, "utf-8");
+    expect(byteLen).toBeLessThanOrEqual(28000);
+
+    // Caller prompt must stay completely intact and appear BEFORE injected context.
+    expect(rewritten).toContain("EXCLUSIVE_WRITE_BOUNDARY_HEAD");
+    expect(rewritten).toContain("EXCLUSIVE_WRITE_BOUNDARY_TAIL_MUST_SURVIVE");
+    expect(rewritten.indexOf("## Your Task")).toBeLessThan(
+      rewritten.indexOf("## Your Context"),
+    );
+
+    // Task artifacts prioritized ahead of oversized JSONL specs.
+    expect(rewritten).toContain("PRD_CORE_SENTINEL");
+    expect(rewritten).toContain("DESIGN_CORE_SENTINEL");
+
+    // Every overflow JSONL entry must remain discoverable via index notice (none clipped).
+    for (const rel of specPaths) {
+      expect(rewritten).toContain(rel);
+    }
+  });
 });

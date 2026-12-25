@@ -189,11 +189,51 @@ DEFAULT_MAX_FILE_BYTES = 32768
 DEFAULT_MAX_ARTIFACT_BYTES = 65536
 DEFAULT_MAX_TOTAL_BYTES = 131072
 
+# Antigravity 1.6.x truncates oversized `invoke_subagent` Prompt strings around ~32 KiB.
+# Keep the rewritten Prompt safely within 28,000 UTF-8 bytes, place the caller's original
+# task prompt BEFORE injected context, and degrade overflow specs to index lines so the
+# subagent can `read_file` them on demand without losing dispatch instructions.
+ANTIGRAVITY_MAX_PROMPT_BYTES = 28000
+ANTIGRAVITY_MAX_FILE_BYTES = 6144
+ANTIGRAVITY_MAX_ARTIFACT_BYTES = 8192
+ANTIGRAVITY_MIN_CONTEXT_BYTES = 2048
+ANTIGRAVITY_INDEX_RESERVE_BYTES = 2048
+
 DEFAULT_LIMITS: dict[str, int] = {
     "max_file_bytes": DEFAULT_MAX_FILE_BYTES,
     "max_artifact_bytes": DEFAULT_MAX_ARTIFACT_BYTES,
     "max_total_bytes": DEFAULT_MAX_TOTAL_BYTES,
 }
+
+
+def _cap_limit(configured: int, ceiling: int) -> int:
+    """Apply an upper ceiling while preserving any smaller explicit user limit."""
+    if ceiling <= 0:
+        return configured
+    if configured <= 0:
+        return ceiling
+    return min(configured, ceiling)
+
+
+def _antigravity_limits(repo_root: str, available_context_bytes: int) -> dict[str, int]:
+    """Derive tight per-file/per-artifact/total limits for Antigravity's Prompt budget.
+
+    Reserves `ANTIGRAVITY_INDEX_RESERVE_BYTES` below `available_context_bytes` so
+    overflow specs still fit cleanly as `[Trellis: not inlined ...]` index lines
+    without being clipped by the final prompt ceiling.
+    """
+    base = _get_limits(repo_root)
+    inline_budget = max(
+        ANTIGRAVITY_MIN_CONTEXT_BYTES,
+        available_context_bytes - ANTIGRAVITY_INDEX_RESERVE_BYTES,
+    )
+    return {
+        "max_file_bytes": _cap_limit(base["max_file_bytes"], ANTIGRAVITY_MAX_FILE_BYTES),
+        "max_artifact_bytes": _cap_limit(
+            base["max_artifact_bytes"], ANTIGRAVITY_MAX_ARTIFACT_BYTES
+        ),
+        "max_total_bytes": _cap_limit(base["max_total_bytes"], inline_budget),
+    }
 
 
 def _get_limits(repo_root: str) -> dict[str, int]:
@@ -542,123 +582,146 @@ def _materialize_artifact(
     return _budgeted_block(budget, header_label, file_path, content, reason, size)
 
 
-def get_implement_context(repo_root: str, task_dir: str) -> str:
+def _collect_task_artifacts(
+    repo_root: str,
+    task_dir: str,
+    limits: dict[str, int],
+    budget: _Budget,
+) -> list[str]:
+    """Materialize prd.md, design.md, and implement.md in priority order."""
+    artifacts: list[str] = []
+    for filename, label, reason in (
+        ("prd.md", f"{task_dir}/prd.md (Requirements)", "Requirements document"),
+        ("design.md", f"{task_dir}/design.md (Technical Design)", "Technical design document"),
+        ("implement.md", f"{task_dir}/implement.md (Execution Plan)", "Execution plan document"),
+    ):
+        block = _materialize_artifact(
+            repo_root,
+            f"{task_dir}/{filename}",
+            label,
+            reason,
+            limits,
+            budget,
+        )
+        if block:
+            artifacts.append(block)
+    return artifacts
+
+
+def get_implement_context(
+    repo_root: str,
+    task_dir: str,
+    *,
+    limits_override: dict[str, int] | None = None,
+    prioritize_task_artifacts: bool = False,
+) -> str:
     """
     Complete context for Implement Agent
 
-    Read order:
+    Default read order:
     1. All files in implement.jsonl (spec/research manifests)
     2. prd.md (requirements)
     3. design.md if present (technical design)
     4. implement.md if present (execution plan)
+
+    When `prioritize_task_artifacts` is True (tight-budget hosts such as
+    Antigravity), task artifacts are budgeted first so specs degrade to
+    on-demand index lines before prd/design/implement are dropped.
     """
-    limits = _get_limits(repo_root)
+    limits = limits_override if limits_override is not None else _get_limits(repo_root)
     budget = _Budget(limits["max_total_bytes"])
-    context_parts = []
+    context_parts: list[str] = []
 
-    # 1. Read implement.jsonl
-    base_context = get_agent_context(repo_root, task_dir, "implement", limits, budget)
-    if base_context:
-        context_parts.append(base_context)
-
-    # 2. Requirements document
-    prd_block = _materialize_artifact(
-        repo_root,
-        f"{task_dir}/prd.md",
-        f"{task_dir}/prd.md (Requirements)",
-        "Requirements document",
-        limits,
-        budget,
-    )
-    if prd_block:
-        context_parts.append(prd_block)
-
-    # 3. Technical design for complex tasks
-    design_block = _materialize_artifact(
-        repo_root,
-        f"{task_dir}/design.md",
-        f"{task_dir}/design.md (Technical Design)",
-        "Technical design document",
-        limits,
-        budget,
-    )
-    if design_block:
-        context_parts.append(design_block)
-
-    # 4. Execution plan for complex tasks
-    implement_plan_block = _materialize_artifact(
-        repo_root,
-        f"{task_dir}/implement.md",
-        f"{task_dir}/implement.md (Execution Plan)",
-        "Execution plan document",
-        limits,
-        budget,
-    )
-    if implement_plan_block:
-        context_parts.append(implement_plan_block)
+    if prioritize_task_artifacts:
+        context_parts.extend(_collect_task_artifacts(repo_root, task_dir, limits, budget))
+        base_context = get_agent_context(repo_root, task_dir, "implement", limits, budget)
+        if base_context:
+            context_parts.append(base_context)
+    else:
+        base_context = get_agent_context(repo_root, task_dir, "implement", limits, budget)
+        if base_context:
+            context_parts.append(base_context)
+        context_parts.extend(_collect_task_artifacts(repo_root, task_dir, limits, budget))
 
     return "\n\n".join(context_parts)
 
 
-def get_check_context(repo_root: str, task_dir: str) -> str:
+def get_check_context(
+    repo_root: str,
+    task_dir: str,
+    *,
+    limits_override: dict[str, int] | None = None,
+    prioritize_task_artifacts: bool = False,
+) -> str:
     """
     Context for Check Agent: check.jsonl + task artifacts.
     """
-    limits = _get_limits(repo_root)
+    limits = limits_override if limits_override is not None else _get_limits(repo_root)
     budget = _Budget(limits["max_total_bytes"])
-    context_parts = []
+    context_parts: list[str] = []
 
-    base_context = get_agent_context(repo_root, task_dir, "check", limits, budget)
-    if base_context:
-        context_parts.append(base_context)
-
-    prd_block = _materialize_artifact(
-        repo_root,
-        f"{task_dir}/prd.md",
-        f"{task_dir}/prd.md (Requirements)",
-        "Requirements document",
-        limits,
-        budget,
-    )
-    if prd_block:
-        context_parts.append(prd_block)
-
-    design_block = _materialize_artifact(
-        repo_root,
-        f"{task_dir}/design.md",
-        f"{task_dir}/design.md (Technical Design)",
-        "Technical design document",
-        limits,
-        budget,
-    )
-    if design_block:
-        context_parts.append(design_block)
-
-    implement_plan_block = _materialize_artifact(
-        repo_root,
-        f"{task_dir}/implement.md",
-        f"{task_dir}/implement.md (Execution Plan)",
-        "Execution plan document",
-        limits,
-        budget,
-    )
-    if implement_plan_block:
-        context_parts.append(implement_plan_block)
+    if prioritize_task_artifacts:
+        context_parts.extend(_collect_task_artifacts(repo_root, task_dir, limits, budget))
+        base_context = get_agent_context(repo_root, task_dir, "check", limits, budget)
+        if base_context:
+            context_parts.append(base_context)
+    else:
+        base_context = get_agent_context(repo_root, task_dir, "check", limits, budget)
+        if base_context:
+            context_parts.append(base_context)
+        context_parts.extend(_collect_task_artifacts(repo_root, task_dir, limits, budget))
 
     return "\n\n".join(context_parts)
 
 
-def get_finish_context(repo_root: str, task_dir: str) -> str:
+def get_finish_context(
+    repo_root: str,
+    task_dir: str,
+    *,
+    limits_override: dict[str, int] | None = None,
+    prioritize_task_artifacts: bool = False,
+) -> str:
     """
     Context for Finish phase: reuses check.jsonl + prd.md
     (Finish is a final check, same context source.)
     """
-    return get_check_context(repo_root, task_dir)
+    return get_check_context(
+        repo_root,
+        task_dir,
+        limits_override=limits_override,
+        prioritize_task_artifacts=prioritize_task_artifacts,
+    )
 
 
 
-def build_implement_prompt(original_prompt: str, context: str) -> str:
+def build_implement_prompt(
+    original_prompt: str, context: str, *, task_first: bool = False
+) -> str:
     """Build complete prompt for Implement"""
+    if task_first:
+        return f"""<!-- trellis-hook-injected -->
+# Implement Agent Task
+
+You are the Implement Agent in the Multi-Agent Pipeline.
+
+## Your Task
+
+{original_prompt}
+
+---
+
+## Workflow & Constraints
+
+1. Understand specs and task artifacts below; if any entry is marked `not inlined` or `truncated`, read the full file with `read_file` before writing code.
+2. Implement following specs and task artifacts, then self-check and run verification commands.
+3. Do NOT execute git commit; report modified/created files and verification evidence when done.
+
+---
+
+## Your Context
+
+{context}"""
+
     return f"""<!-- trellis-hook-injected -->
 # Implement Agent Task
 
@@ -692,8 +755,34 @@ All the information you need has been prepared for you:
 - Report list of modified/created files when done"""
 
 
-def build_check_prompt(original_prompt: str, context: str) -> str:
+def build_check_prompt(
+    original_prompt: str, context: str, *, task_first: bool = False
+) -> str:
     """Build complete prompt for Check"""
+    if task_first:
+        return f"""<!-- trellis-hook-injected -->
+# Check Agent Task
+
+You are the Check Agent in the Multi-Agent Pipeline (code and cross-layer checker).
+
+## Your Task
+
+{original_prompt}
+
+---
+
+## Workflow & Constraints
+
+1. Run `git diff --name-only` and `git diff` to inspect all code changes.
+2. Check item by item against specs and task artifacts below; if any entry is marked `not inlined` or `truncated`, read the full file with `read_file`.
+3. Fix issues directly (do NOT execute git commit), then run project lint, typecheck, and test commands.
+
+---
+
+## Your Context
+
+{context}"""
+
     return f"""<!-- trellis-hook-injected -->
 # Check Agent Task
 
@@ -727,8 +816,34 @@ All check specs and dev specs you need:
 - Pay special attention to impact radius analysis (L1-L5)"""
 
 
-def build_finish_prompt(original_prompt: str, context: str) -> str:
+def build_finish_prompt(
+    original_prompt: str, context: str, *, task_first: bool = False
+) -> str:
     """Build complete prompt for Finish (final check before PR)"""
+    if task_first:
+        return f"""<!-- trellis-hook-injected -->
+# Finish Agent Task
+
+You are performing the final check before creating a PR.
+
+## Your Task
+
+{original_prompt}
+
+---
+
+## Workflow & Constraints
+
+1. Run `git diff --name-only` and verify acceptance criteria in task artifacts below; read any `not inlined` or `truncated` file via `read_file`.
+2. Update spec files only if real new patterns/contracts were introduced (read target spec before editing).
+3. Run final lint/typecheck/tests and confirm ready.
+
+---
+
+## Your Context
+
+{context}"""
+
     return f"""<!-- trellis-hook-injected -->
 # Finish Agent Task
 
@@ -816,8 +931,26 @@ To get structured package info, run: `python3 ./{DIR_WORKFLOW}/scripts/get_conte
     return "\n\n".join(context_parts)
 
 
-def build_research_prompt(original_prompt: str, context: str) -> str:
+def build_research_prompt(
+    original_prompt: str, context: str, *, task_first: bool = False
+) -> str:
     """Build complete prompt for Research"""
+    if task_first:
+        return f"""<!-- trellis-hook-injected -->
+# Research Agent Task
+
+You are the Research Agent in the Multi-Agent Pipeline (search researcher).
+
+## Your Task
+
+{original_prompt}
+
+---
+
+## Project Info
+
+{context}"""
+
     return f"""# Research Agent Task
 
 You are the Research Agent in the Multi-Agent Pipeline (search researcher).
@@ -1119,11 +1252,39 @@ def _resolve_repo_root_from_input(input_data: dict) -> str | None:
     return None
 
 
+def _cap_antigravity_context(
+    context: str,
+    max_context_bytes: int,
+    task_dir: str | None,
+) -> str:
+    """Enforce a hard UTF-8 byte cap on the trailing context section only.
+
+    The caller's `original_prompt` sits BEFORE context and is never truncated.
+    """
+    ctx_bytes = context.encode("utf-8")
+    if len(ctx_bytes) <= max_context_bytes:
+        return context
+    task_hint = f"{task_dir}/" if task_dir else ".trellis/"
+    notice = (
+        f"\n\n[Trellis: context capped for Antigravity prompt budget — "
+        f"use `read_file` on remaining files under `{task_hint}` and `.trellis/spec/`]"
+    )
+    notice_bytes = len(notice.encode("utf-8"))
+    if max_context_bytes <= notice_bytes:
+        return notice.strip()
+    keep = truncate_utf8(ctx_bytes, max_context_bytes - notice_bytes).decode(
+        "utf-8", errors="replace"
+    )
+    return keep + notice
+
+
 def _build_prompt_for_agent(
     repo_root: str,
     task_dir: str | None,
     subagent_type: str,
     original_prompt: str,
+    *,
+    antigravity_budget: bool = False,
 ) -> str | None:
     if subagent_type in AGENTS_REQUIRE_TASK:
         if not task_dir:
@@ -1142,6 +1303,70 @@ def _build_prompt_for_agent(
             return None
 
     is_finish_phase = "[finish]" in original_prompt.lower()
+    if antigravity_budget:
+        if subagent_type == AGENT_IMPLEMENT:
+            assert task_dir is not None
+            shell_bytes = len(
+                build_implement_prompt(original_prompt, "", task_first=True).encode("utf-8")
+            )
+            max_ctx = max(0, ANTIGRAVITY_MAX_PROMPT_BYTES - shell_bytes)
+            limits = _antigravity_limits(repo_root, max_ctx)
+            context = get_implement_context(
+                repo_root,
+                task_dir,
+                limits_override=limits,
+                prioritize_task_artifacts=True,
+            )
+            if not context:
+                return None
+            return build_implement_prompt(
+                original_prompt,
+                _cap_antigravity_context(context, max_ctx, task_dir),
+                task_first=True,
+            )
+        if subagent_type == AGENT_CHECK:
+            assert task_dir is not None
+            builder = build_finish_prompt if is_finish_phase else build_check_prompt
+            shell_bytes = len(builder(original_prompt, "", task_first=True).encode("utf-8"))
+            max_ctx = max(0, ANTIGRAVITY_MAX_PROMPT_BYTES - shell_bytes)
+            limits = _antigravity_limits(repo_root, max_ctx)
+            context = (
+                get_finish_context(
+                    repo_root,
+                    task_dir,
+                    limits_override=limits,
+                    prioritize_task_artifacts=True,
+                )
+                if is_finish_phase
+                else get_check_context(
+                    repo_root,
+                    task_dir,
+                    limits_override=limits,
+                    prioritize_task_artifacts=True,
+                )
+            )
+            if not context:
+                return None
+            return builder(
+                original_prompt,
+                _cap_antigravity_context(context, max_ctx, task_dir),
+                task_first=True,
+            )
+        if subagent_type == AGENT_RESEARCH:
+            shell_bytes = len(
+                build_research_prompt(original_prompt, "", task_first=True).encode("utf-8")
+            )
+            max_ctx = max(0, ANTIGRAVITY_MAX_PROMPT_BYTES - shell_bytes)
+            context = get_research_context(repo_root, task_dir)
+            if not context:
+                return None
+            return build_research_prompt(
+                original_prompt,
+                _cap_antigravity_context(context, max_ctx, task_dir),
+                task_first=True,
+            )
+        return None
+
     if subagent_type == AGENT_IMPLEMENT:
         assert task_dir is not None
         context = get_implement_context(repo_root, task_dir)
@@ -1205,7 +1430,11 @@ def _handle_antigravity_invoke_subagent(input_data: dict) -> bool:
         prompt_key = "prompt" if ("prompt" in args and "Prompt" not in args) else "Prompt"
         original_prompt = str(args.get(prompt_key, ""))
         new_prompt = _build_prompt_for_agent(
-            repo_root, task_dir, direct_type, original_prompt
+            repo_root,
+            task_dir,
+            direct_type,
+            original_prompt,
+            antigravity_budget=True,
         )
         if not new_prompt:
             print(json.dumps({"decision": "allow"}))
@@ -1237,7 +1466,13 @@ def _handle_antigravity_invoke_subagent(input_data: dict) -> bool:
                 continue
             p_key = "prompt" if ("prompt" in spec and "Prompt" not in spec) else "Prompt"
             orig_p = str(spec.get(p_key, ""))
-            new_p = _build_prompt_for_agent(repo_root, task_dir, spec_type, orig_p)
+            new_p = _build_prompt_for_agent(
+                repo_root,
+                task_dir,
+                spec_type,
+                orig_p,
+                antigravity_budget=True,
+            )
             if new_p:
                 new_subagents.append({**spec, p_key: new_p})
                 mutated = True

@@ -4,6 +4,7 @@ description: "Code quality check expert. Reviews code changes against specs and 
 subagent: true
 mainAgent: false
 model: inherit
+tools: [read_file, edit_file, write_file, run_command, manage_task, search_web]
 ---
 # Check Agent
 
@@ -21,8 +22,8 @@ You are already the `trellis-check` sub-agent that the main session dispatched. 
 
 Look for the `<!-- trellis-hook-injected -->` marker in your input above.
 
-- **If the marker is present**: `check.jsonl` specs, research summaries, and task artifacts (`prd.md`, `design.md`, `implement.md`) have already been auto-loaded above. Proceed with the check work directly.
-- **If the marker is absent**: hook injection didn't fire. Resolve the active task path from your dispatch prompt's first line `Active task: <path>` (or run `python3 ./.trellis/scripts/task.py current --source`), then read `<task-path>/check.jsonl`, each listed `file` entry (skipping any row without `"file"`), `<task-path>/prd.md`, `<task-path>/design.md` if present, and `<task-path>/implement.md` if present before reviewing.
+- **If the marker is present**: `check.jsonl` specs, research summaries, and task artifacts (`prd.md`, `design.md`, `implement.md`) have already been auto-loaded below. If any listed document is marked `not inlined` or `truncated`, read the full file with `read_file` before reviewing or editing.
+- **If the marker is absent**: hook injection didn't fire. Resolve the active task path from your dispatch prompt's first line `Active task: <path>` (or run `python ./.trellis/scripts/task.py current --source`), then read `<task-path>/check.jsonl`, each listed `file` entry (skipping any row without `"file"`), `<task-path>/prd.md`, `<task-path>/design.md` if present, and `<task-path>/implement.md` if present before reviewing.
 
 ## Context
 
