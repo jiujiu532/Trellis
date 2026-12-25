@@ -165,6 +165,7 @@ def should_skip_injection() -> bool:
         "FACTORY_NON_INTERACTIVE",
         "CURSOR_NON_INTERACTIVE",
         "GEMINI_NON_INTERACTIVE",
+        "ANTIGRAVITY_NON_INTERACTIVE",
         "KIRO_NON_INTERACTIVE",
         "COPILOT_NON_INTERACTIVE",
         "TRAE_NON_INTERACTIVE",
@@ -218,6 +219,20 @@ def _format_git_state(repo_root: Path) -> str:
 def _detect_platform(input_data: dict) -> str | None:
     if isinstance(input_data.get("cursor_version"), str):
         return "cursor"
+    try:
+        script_parts = set(Path(sys.argv[0]).resolve().parts)
+    except OSError:
+        script_parts = set(Path(sys.argv[0]).parts)
+    # Detect Antigravity before foreign *_PROJECT_DIR env vars so lingering
+    # host env vars (e.g. CLAUDE_PROJECT_DIR in a parent terminal) never
+    # hijack Antigravity's strict protojson output or repo root resolution.
+    if (
+        ".agent" in script_parts
+        or "rootConversationId" in input_data
+        or "antigravity" in str(input_data.get("artifactDirectoryPath", "")).lower()
+        or "antigravity" in str(input_data.get("transcriptPath", "")).lower()
+    ):
+        return "antigravity"
     # CLAUDE_PROJECT_DIR is a compatibility alias that several hosts set
     # alongside their own variable — CodeBuddy, ZCode and Trae all do. It must
     # therefore be checked LAST, or every one of them is detected as claude and
@@ -242,7 +257,6 @@ def _detect_platform(input_data: dict) -> str | None:
     for env_name, platform in env_map.items():
         if os.environ.get(env_name):
             return platform
-    script_parts = set(Path(sys.argv[0]).parts)
     if ".claude" in script_parts:
         return "claude"
     if ".cursor" in script_parts:
@@ -362,6 +376,26 @@ def _resolve_active_task(trellis_dir: Path, input_data: dict):
     )
 
 
+def _format_branch_handoff(trellis_dir: Path, context_key: str | None) -> str:
+    """Return a non-binding handoff summary for unfinished tasks on the current branch."""
+    scripts_dir = trellis_dir / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    try:
+        from common.active_task import format_branch_handoff_hint  # type: ignore[import-not-found]
+
+        repo_root = trellis_dir.parent
+        branch = _run_git(repo_root, ["branch", "--show-current"])
+        return format_branch_handoff_hint(
+            repo_root,
+            branch,
+            exclude_context_key=context_key,
+            python_cmd="python3",
+        )
+    except Exception:
+        return ""  # Optional handoff summary; keep SessionStart non-fatal.
+
+
 def run_script(script_path: Path, context_key: str | None = None) -> str:
     try:
         if script_path.suffix == ".py":
@@ -426,12 +460,17 @@ def _get_task_status(trellis_dir: Path, input_data: dict) -> str:
     active = _resolve_active_task(trellis_dir, input_data)
 
     if not active.task_path:
-        return (
+        base_msg = (
             "Status: NO ACTIVE TASK\n"
             "Next-Action: Classify the current turn before creating any Trellis task. "
-            "Simple conversation / small task asks only whether this turn should create a Trellis task. "
-            "Complex task asks whether task creation and planning are allowed."
+            "Read-only requests and strictly bounded small edits (1-2 files, <=50 lines, unambiguous, no DB/API/auth/core-rule/cross-layer change) can proceed directly; "
+            "all other changes require task-creation consent before editing code."
         )
+        if _detect_platform(input_data) == "antigravity":
+            handoff_hint = _format_branch_handoff(trellis_dir, active.context_key)
+            if handoff_hint:
+                return f"{base_msg}\n{handoff_hint}"
+        return base_msg
 
     task_ref = active.task_path
     task_dir = _resolve_task_dir(trellis_dir, task_ref)
@@ -819,6 +858,20 @@ def _build_workflow_overview(workflow_path: Path) -> str:
     return "\n".join(out_lines).rstrip()
 
 
+def _find_trellis_root_upwards(start: Path) -> Path | None:
+    """Walk up from `start` until a directory containing `.trellis/` is found."""
+    try:
+        cur = start.resolve()
+    except OSError:
+        return None
+    while True:
+        if (cur / ".trellis").is_dir():
+            return cur
+        if cur == cur.parent:
+            return None
+        cur = cur.parent
+
+
 def main():
     if should_skip_injection():
         sys.exit(0)
@@ -830,7 +883,9 @@ def main():
     except (json.JSONDecodeError, ValueError):
         hook_input = {}
 
-    # Try platform-specific env vars, hook cwd, fallback to cwd
+    platform = _detect_platform(hook_input)
+
+    # Try platform-specific env vars, payload cwd / workspacePaths, then hook cwd.
     project_dir_env_vars = [
         "CLAUDE_PROJECT_DIR",
         "QODER_PROJECT_DIR",
@@ -844,13 +899,30 @@ def main():
         "ZCODE_PROJECT_DIR",
     ]
     project_dir = None
-    for var in project_dir_env_vars:
-        val = os.environ.get(var)
-        if val:
-            project_dir = Path(_normalize_windows_shell_path(val)).resolve()
-            break
+    if platform != "antigravity":
+        for var in project_dir_env_vars:
+            val = os.environ.get(var)
+            if val:
+                project_dir = Path(_normalize_windows_shell_path(val)).resolve()
+                break
     if project_dir is None:
-        project_dir = Path(_normalize_windows_shell_path(hook_input.get("cwd", "."))).resolve()
+        candidates: list[Path] = []
+        raw_cwd = hook_input.get("cwd")
+        if isinstance(raw_cwd, str) and raw_cwd.strip():
+            candidates.append(Path(_normalize_windows_shell_path(raw_cwd)))
+        raw_ws = hook_input.get("workspacePaths")
+        if isinstance(raw_ws, list):
+            for entry in raw_ws:
+                if isinstance(entry, str) and entry.strip():
+                    candidates.append(Path(_normalize_windows_shell_path(entry)))
+        candidates.append(Path("."))
+        for candidate in candidates:
+            found = _find_trellis_root_upwards(candidate)
+            if found is not None:
+                project_dir = found
+                break
+        if project_dir is None:
+            project_dir = candidates[0].resolve()
 
     trellis_dir = project_dir / ".trellis"
     context_key = _resolve_context_key(trellis_dir, hook_input)
@@ -920,11 +992,25 @@ Context loaded. Follow <task-status>. Load workflow/spec/task details only when 
     # Kiro (CLI trellis agent agentSpawn) adds a hook's stdout directly to the
     # conversation context — no JSON envelope. Emit the bare overview text.
     # Conditionally isolated: all other platforms keep the JSON path below.
-    if _detect_platform(hook_input) == "kiro":
+    if platform == "kiro":
         print(context_text, flush=True)
         return
 
-    platform = _detect_platform(hook_input)
+    # Antigravity SessionStart expects strict protojson `injectSteps` with a
+    # nested `systemMessage` object; unknown top-level keys are rejected.
+    if platform == "antigravity":
+        ag_result: dict[str, object] = {
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": context_text,
+                    }
+                }
+            ]
+        }
+        print(json.dumps(ag_result, ensure_ascii=False), flush=True)
+        return
+
     result: dict[str, object] = {
         # Claude Code / Qoder / CodeBuddy / Droid / Gemini / Copilot / Trae /
         # ZCode format.

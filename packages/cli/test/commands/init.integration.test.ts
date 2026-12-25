@@ -338,12 +338,53 @@ describe("init() integration", () => {
     expect(fs.existsSync(path.join(tmpDir, ".cursor"))).toBe(false);
   });
 
-  it("#3d antigravity platform creates .agent/workflows", async () => {
+  it("#3d antigravity platform creates .agent workflows, agents, and hooks", async () => {
     await init({ yes: true, antigravity: true });
 
     expect(fs.existsSync(path.join(tmpDir, ".agent", "workflows"))).toBe(true);
+    // SessionStart hook supersedes start.md; continue & finish-work ship with frontmatter
     expect(
       fs.existsSync(path.join(tmpDir, ".agent", "workflows", "start.md")),
+    ).toBe(false);
+    expect(
+      fs.existsSync(path.join(tmpDir, ".agent", "workflows", "continue.md")),
+    ).toBe(true);
+    expect(
+      fs.existsSync(
+        path.join(tmpDir, ".agent", "workflows", "finish-work.md"),
+      ),
+    ).toBe(true);
+    expect(fs.existsSync(path.join(tmpDir, ".agent", "hooks.json"))).toBe(true);
+    expect(
+      fs.existsSync(path.join(tmpDir, ".agent", "hooks", "session-start.py")),
+    ).toBe(true);
+    expect(
+      fs.existsSync(
+        path.join(tmpDir, ".agent", "hooks", "inject-workflow-state.py"),
+      ),
+    ).toBe(true);
+    expect(
+      fs.existsSync(
+        path.join(tmpDir, ".agent", "hooks", "inject-shell-session-context.py"),
+      ),
+    ).toBe(true);
+    expect(
+      fs.existsSync(
+        path.join(tmpDir, ".agent", "hooks", "inject-subagent-context.py"),
+      ),
+    ).toBe(true);
+    expect(
+      fs.existsSync(
+        path.join(tmpDir, ".agent", "agents", "trellis-implement.md"),
+      ),
+    ).toBe(true);
+    expect(
+      fs.existsSync(path.join(tmpDir, ".agent", "agents", "trellis-check.md")),
+    ).toBe(true);
+    expect(
+      fs.existsSync(
+        path.join(tmpDir, ".agent", "agents", "trellis-research.md"),
+      ),
     ).toBe(true);
     expect(fs.existsSync(path.join(tmpDir, ".claude"))).toBe(false);
     expect(fs.existsSync(path.join(tmpDir, ".cursor"))).toBe(false);

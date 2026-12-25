@@ -92,6 +92,18 @@ def _detect_platform(input_data: dict) -> str | None:
         return "codex"
     if isinstance(input_data.get("cursor_version"), str):
         return "cursor"
+    try:
+        script_parts = set(Path(sys.argv[0]).resolve().parts)
+    except OSError:
+        script_parts = set(Path(sys.argv[0]).parts)
+    # Detect Antigravity before foreign *_PROJECT_DIR env vars.
+    if (
+        ".agent" in script_parts
+        or isinstance(input_data.get("toolCall"), dict)
+        or "rootConversationId" in input_data
+        or "antigravity" in str(input_data.get("artifactDirectoryPath", "")).lower()
+    ):
+        return "antigravity"
     # CLAUDE_PROJECT_DIR is a compatibility alias that several hosts set
     # alongside their own variable — CodeBuddy, ZCode and Trae all do. It must
     # therefore be checked LAST, or every one of them is detected as claude and
@@ -116,7 +128,6 @@ def _detect_platform(input_data: dict) -> str | None:
     for env_name, platform in env_map.items():
         if os.environ.get(env_name):
             return platform
-    script_parts = set(Path(sys.argv[0]).parts)
     if ".claude" in script_parts:
         return "claude"
     if ".cursor" in script_parts:
@@ -1089,6 +1100,161 @@ def _parse_hook_input(input_data: dict) -> tuple[str, str, dict]:
     return "", "", tool_input
 
 
+def _resolve_repo_root_from_input(input_data: dict) -> str | None:
+    candidates: list[str] = []
+    cwd = _string_value(input_data.get("cwd"))
+    if cwd:
+        candidates.append(cwd)
+    ws_paths = input_data.get("workspacePaths")
+    if isinstance(ws_paths, list):
+        for entry in ws_paths:
+            ws = _string_value(entry)
+            if ws:
+                candidates.append(ws)
+    candidates.append(os.getcwd())
+    for candidate in candidates:
+        repo_root = find_repo_root(candidate)
+        if repo_root:
+            return repo_root
+    return None
+
+
+def _build_prompt_for_agent(
+    repo_root: str,
+    task_dir: str | None,
+    subagent_type: str,
+    original_prompt: str,
+) -> str | None:
+    if subagent_type in AGENTS_REQUIRE_TASK:
+        if not task_dir:
+            return None
+        try:
+            root_real = os.path.realpath(repo_root)
+            workflow_real = os.path.realpath(os.path.join(repo_root, ".trellis"))
+            task_dir_full = os.path.realpath(os.path.join(repo_root, task_dir))
+            if not _real_path_contained(root_real, task_dir_full) and not (
+                _real_path_contained(workflow_real, task_dir_full)
+            ):
+                return None
+        except OSError:
+            return None
+        if not os.path.exists(task_dir_full):
+            return None
+
+    is_finish_phase = "[finish]" in original_prompt.lower()
+    if subagent_type == AGENT_IMPLEMENT:
+        assert task_dir is not None
+        context = get_implement_context(repo_root, task_dir)
+        return build_implement_prompt(original_prompt, context) if context else None
+    if subagent_type == AGENT_CHECK:
+        assert task_dir is not None
+        if is_finish_phase:
+            context = get_finish_context(repo_root, task_dir)
+            return build_finish_prompt(original_prompt, context) if context else None
+        context = get_check_context(repo_root, task_dir)
+        return build_check_prompt(original_prompt, context) if context else None
+    if subagent_type == AGENT_RESEARCH:
+        context = get_research_context(repo_root, task_dir)
+        return build_research_prompt(original_prompt, context) if context else None
+    return None
+
+
+def _handle_antigravity_invoke_subagent(input_data: dict) -> bool:
+    """Handle Antigravity PreToolUse for `invoke_subagent`.
+
+    Supports both the single-call args shape (`TypeName`, `Prompt`) and the
+    batched `Subagents` list shape documented in Antigravity's hooks reference.
+    Emits strict protojson `{"decision": "allow", "overwrite": ...}` when a
+    Trellis subagent is matched. Returns True when the payload was handled as
+    an Antigravity `toolCall` event.
+    """
+    tool_call = input_data.get("toolCall")
+    if not isinstance(tool_call, dict):
+        return False
+    tool_name = _string_value(tool_call.get("name"))
+    if tool_name != "invoke_subagent":
+        print(json.dumps({"decision": "allow"}))
+        return True
+    args = tool_call.get("args")
+    if not isinstance(args, dict):
+        print(json.dumps({"decision": "allow"}))
+        return True
+
+    repo_root = _resolve_repo_root_from_input(input_data)
+    if not repo_root:
+        print(json.dumps({"decision": "allow"}))
+        return True
+
+    # Antigravity PreToolUse always supplies rootConversationId/conversationId,
+    # so keep strict session isolation (PR #608): an unbound Antigravity window
+    # must never silently borrow another host's sole session file.
+    task_dir = get_current_task(
+        repo_root,
+        input_data,
+        platform="antigravity",
+        allow_single_session_fallback=False,
+        require_existing=True,
+    )
+
+    # Shape 1: single-call invoke_subagent({TypeName, Prompt, Role, ...})
+    direct_type = _string_value(args.get("TypeName") or args.get("typeName"))
+    if direct_type:
+        if direct_type not in AGENTS_ALL:
+            print(json.dumps({"decision": "allow"}))
+            return True
+        prompt_key = "prompt" if ("prompt" in args and "Prompt" not in args) else "Prompt"
+        original_prompt = str(args.get(prompt_key, ""))
+        new_prompt = _build_prompt_for_agent(
+            repo_root, task_dir, direct_type, original_prompt
+        )
+        if not new_prompt:
+            print(json.dumps({"decision": "allow"}))
+            return True
+        output = {
+            "decision": "allow",
+            "overwrite": {prompt_key: new_prompt},
+        }
+        print(json.dumps(output, ensure_ascii=False))
+        return True
+
+    # Shape 2: batched invoke_subagent({Subagents: [{TypeName, Prompt, ...}]})
+    subagents_key = (
+        "Subagents"
+        if "Subagents" in args
+        else ("subagents" if "subagents" in args else "")
+    )
+    subagents = args.get(subagents_key) if subagents_key else None
+    if isinstance(subagents, list):
+        mutated = False
+        new_subagents = []
+        for spec in subagents:
+            if not isinstance(spec, dict):
+                new_subagents.append(spec)
+                continue
+            spec_type = _string_value(spec.get("TypeName") or spec.get("typeName"))
+            if spec_type not in AGENTS_ALL:
+                new_subagents.append(spec)
+                continue
+            p_key = "prompt" if ("prompt" in spec and "Prompt" not in spec) else "Prompt"
+            orig_p = str(spec.get(p_key, ""))
+            new_p = _build_prompt_for_agent(repo_root, task_dir, spec_type, orig_p)
+            if new_p:
+                new_subagents.append({**spec, p_key: new_p})
+                mutated = True
+            else:
+                new_subagents.append(spec)
+        if mutated:
+            output = {
+                "decision": "allow",
+                "overwrite": {subagents_key: new_subagents},
+            }
+            print(json.dumps(output, ensure_ascii=False))
+            return True
+
+    print(json.dumps({"decision": "allow"}))
+    return True
+
+
 def main():
     if os.environ.get("TRELLIS_HOOKS") == "0" or os.environ.get("TRELLIS_DISABLE_HOOKS") == "1":
         sys.exit(0)
@@ -1107,6 +1273,9 @@ def main():
             # A native context hook must never prevent Codex from spawning the
             # requested child when its runtime state is unavailable or stale.
             pass
+        sys.exit(0)
+
+    if _handle_antigravity_invoke_subagent(input_data):
         sys.exit(0)
 
     subagent_type, original_prompt, tool_input = _parse_hook_input(input_data)

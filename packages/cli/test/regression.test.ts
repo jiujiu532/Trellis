@@ -8909,9 +8909,17 @@ describe("regression: platform additions (beta.9, beta.13, beta.16)", () => {
     expect(AI_TOOLS.gemini.configDir).toBe(".gemini");
   });
 
-  it("[antigravity] Antigravity platform is registered", () => {
+  it("[antigravity] Antigravity platform is registered with full class-1 hooks and subagents", () => {
     expect(AI_TOOLS).toHaveProperty("antigravity");
     expect(AI_TOOLS.antigravity.configDir).toBe(".agent/workflows");
+    expect(AI_TOOLS.antigravity.hasPythonHooks).toBe(true);
+    expect(AI_TOOLS.antigravity.templateContext.agentCapable).toBe(true);
+    expect(AI_TOOLS.antigravity.templateContext.hasHooks).toBe(true);
+    expect(AI_TOOLS.antigravity.extraManagedPaths).toContain(".agent/agents");
+    expect(AI_TOOLS.antigravity.extraManagedPaths).toContain(".agent/hooks");
+    expect(AI_TOOLS.antigravity.extraManagedPaths).toContain(
+      ".agent/hooks.json",
+    );
   });
 
   it("[devin] Devin platform is registered (formerly Windsurf)", () => {
@@ -9259,6 +9267,7 @@ describe("regression: cli_adapter platform support (beta.9, beta.13, beta.16)", 
     // Sub-agent platform probe.
     expect(taskStore as string).toMatch(/_SUBAGENT_CONFIG_DIRS/);
     expect(taskStore as string).toContain('".claude"');
+    expect(taskStore as string).toContain('".agent/agents"');
     expect(taskStore as string).toContain('".github/copilot"');
     expect(taskStore as string).toContain('".pi"');
     expect(taskStore as string).toContain('".zcode"');

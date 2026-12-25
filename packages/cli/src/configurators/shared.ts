@@ -376,8 +376,8 @@ export interface ResolvedSkillFile {
  * Filter command templates based on platform capabilities.
  *
  * `start.md` is stripped only on platforms that are BOTH `agentCapable` AND
- * `hasHooks` — those platforms (Claude Code, Cursor, Kiro, Gemini, Qoder,
- * CodeBuddy, Copilot, Droid, Pi) have a SessionStart-style hook that
+ * `hasHooks` — those platforms (Claude Code, Cursor, Kiro, Gemini, Antigravity,
+ * Qoder, CodeBuddy, Copilot, Droid, Pi) have a SessionStart-style hook that
  * auto-injects the workflow overview, so a user-facing `start` would be
  * redundant.
  *
@@ -385,8 +385,8 @@ export interface ResolvedSkillFile {
  * have no such hook (or use an out-of-band plugin), so they need the
  * user-invocable `trellis-start` skill / `start.md` command as fallback.
  * Snow is class-1 (`hasHooks: true`) with auto inject + project agents.
- * Agent-less platforms (Kilo, Antigravity, Devin) also keep `start` since
- * they rely entirely on user-triggered workflows.
+ * Agent-less platforms (Kilo, Devin) also keep `start` since they rely
+ * entirely on user-triggered workflows.
  */
 function filterCommands(
   templates: CommonTemplate[],

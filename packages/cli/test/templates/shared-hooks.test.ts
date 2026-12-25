@@ -184,6 +184,17 @@ describe("shared-hooks capability table", () => {
     );
   });
 
+  it("antigravity registers session-start, workflow-state, subagent-context, and shell-session hooks", () => {
+    expect([...SHARED_HOOKS_BY_PLATFORM.antigravity].sort()).toEqual(
+      [
+        "inject-shell-session-context.py",
+        "inject-subagent-context.py",
+        "inject-workflow-state.py",
+        "session-start.py",
+      ].sort(),
+    );
+  });
+
   it("getSharedHookScriptsForPlatform returns exactly the declared set per platform", () => {
     for (const platform of Object.keys(
       SHARED_HOOKS_BY_PLATFORM,

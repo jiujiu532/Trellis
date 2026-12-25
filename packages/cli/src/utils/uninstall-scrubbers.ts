@@ -203,6 +203,110 @@ export function scrubHooksJson(
 }
 
 /**
+ * Scrub Antigravity's `.agent/hooks.json`:
+ *
+ * Top-level keys are named hook groups (`{ "<groupName>": { SessionStart?: [...],
+ * PreInvocation?: [...], PreToolUse?: [{ matcher?, hooks: [...] }], ... } }`).
+ * Commands are invoked relative to `.agent/` (`python hooks/session-start.py`),
+ * so we normalize relative `hooks/...` paths against `.agent/` before matching
+ * `deletedPaths`. User-defined hook groups and non-Trellis handlers are preserved.
+ */
+export function scrubAntigravityHooksJson(
+  content: string,
+  deletedPaths: readonly string[],
+): ScrubResult {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch {
+    return { content, fullyEmpty: false };
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { content, fullyEmpty: false };
+  }
+
+  // Match both full manifest paths (`.agent/hooks/x.py`) and `.agent/`-relative
+  // command tokens (`hooks/x.py`, `./hooks/x.py`).
+  const expandedDeleted: string[] = [...deletedPaths];
+  for (const p of deletedPaths) {
+    if (p.startsWith(".agent/")) {
+      const rel = p.slice(".agent/".length);
+      expandedDeleted.push(rel, `./${rel}`);
+    }
+  }
+
+  const root = parsed as Record<string, unknown>;
+  for (const groupName of Object.keys(root)) {
+    const groupVal = root[groupName];
+    if (
+      groupVal === null ||
+      typeof groupVal !== "object" ||
+      Array.isArray(groupVal)
+    ) {
+      continue;
+    }
+    const groupObj = groupVal as Record<string, unknown>;
+    let hadEventEntries = false;
+    let remainingEventEntries = 0;
+
+    for (const eventName of Object.keys(groupObj)) {
+      const eventArr = groupObj[eventName];
+      if (!Array.isArray(eventArr)) continue;
+      hadEventEntries = true;
+
+      const filteredEvent: unknown[] = [];
+      for (const entry of eventArr) {
+        if (
+          entry !== null &&
+          typeof entry === "object" &&
+          Array.isArray((entry as Record<string, unknown>).hooks)
+        ) {
+          const matcherBlock = entry as Record<string, unknown>;
+          const inner = matcherBlock.hooks as unknown[];
+          const filteredInner = inner.filter((sub) => {
+            const cmd = getEntryCommand(sub);
+            return !(
+              cmd !== null && commandMatchesDeletedPath(cmd, expandedDeleted)
+            );
+          });
+          if (filteredInner.length > 0) {
+            filteredEvent.push({ ...matcherBlock, hooks: filteredInner });
+          }
+          continue;
+        }
+        const cmd = getEntryCommand(entry);
+        if (cmd !== null && commandMatchesDeletedPath(cmd, expandedDeleted)) {
+          continue;
+        }
+        filteredEvent.push(entry);
+      }
+
+      if (filteredEvent.length === 0) {
+        // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
+        delete groupObj[eventName];
+      } else {
+        groupObj[eventName] = filteredEvent;
+        remainingEventEntries += filteredEvent.length;
+      }
+    }
+
+    if (hadEventEntries && remainingEventEntries === 0) {
+      const nonEventKeys = Object.keys(groupObj).filter((k) => k !== "enabled");
+      if (nonEventKeys.length === 0) {
+        // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
+        delete root[groupName];
+      }
+    }
+  }
+
+  const fullyEmpty = Object.keys(root).length === 0;
+  return {
+    content: JSON.stringify(root, null, 2) + "\n",
+    fullyEmpty,
+  };
+}
+
+/**
  * Scrub `.opencode/package.json`:
  * - remove `dependencies["@opencode-ai/plugin"]`
  * - if `dependencies` ends up empty → drop the field
