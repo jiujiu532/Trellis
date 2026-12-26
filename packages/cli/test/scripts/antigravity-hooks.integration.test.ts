@@ -776,4 +776,153 @@ describe("Antigravity 1.6.x lifecycle hooks integration", () => {
       expect(rewritten).toContain(rel);
     }
   });
+
+  it("task.py finish warns softly on core specs >16 KB without blocking exit 0", () => {
+    const taskDir = path.join(repoDir, ".trellis", "tasks", "12-26-finish-warn");
+    fs.mkdirSync(taskDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(taskDir, "task.json"),
+      JSON.stringify({ id: "finish-warn", name: "finish-warn", status: "in_progress" }),
+      "utf-8",
+    );
+
+    const backendSpecDir = path.join(repoDir, ".trellis", "spec", "backend");
+    const refsDir = path.join(backendSpecDir, "references");
+    const guidesDir = path.join(repoDir, ".trellis", "spec", "guides");
+    fs.mkdirSync(refsDir, { recursive: true });
+    fs.mkdirSync(guidesDir, { recursive: true });
+
+    // Core spec > 16 KB should trigger warning.
+    fs.writeFileSync(
+      path.join(backendSpecDir, "oversized-core.md"),
+      "# Oversized Core\n" + "rule line\n".repeat(1800),
+      "utf-8",
+    );
+    // Excluded paths (> 16 KB) must NOT trigger warnings.
+    fs.writeFileSync(
+      path.join(refsDir, "large-ref.md"),
+      "# Large Ref\n" + "detail line\n".repeat(1800),
+      "utf-8",
+    );
+    fs.writeFileSync(
+      path.join(backendSpecDir, "index.md"),
+      "# Index\n" + "index line\n".repeat(1800),
+      "utf-8",
+    );
+    fs.writeFileSync(
+      path.join(guidesDir, "large-guide.md"),
+      "# Guide\n" + "guide line\n".repeat(1800),
+      "utf-8",
+    );
+
+    runHook("hooks/inject-shell-session-context.py", path.join(repoDir, ".agent"), {
+      hookEventName: "PreToolUse",
+      conversationId: "conv-finish-warn",
+      rootConversationId: "conv-finish-warn",
+      cwd: repoDir,
+      toolCall: {
+        id: "cmd-start-1",
+        name: "run_command",
+        args: {
+          CommandLine:
+            "python .trellis/scripts/task.py start .trellis/tasks/12-26-finish-warn",
+        },
+      },
+    });
+    execFileSync(
+      PYTHON_CMD,
+      [".trellis/scripts/task.py", "start", ".trellis/tasks/12-26-finish-warn"],
+      { cwd: repoDir, encoding: "utf-8", env: { ...process.env, PYTHONIOENCODING: "utf-8" } },
+    );
+
+    runHook("hooks/inject-shell-session-context.py", path.join(repoDir, ".agent"), {
+      hookEventName: "PreToolUse",
+      conversationId: "conv-finish-warn",
+      rootConversationId: "conv-finish-warn",
+      cwd: repoDir,
+      toolCall: {
+        id: "cmd-finish-1",
+        name: "run_command",
+        args: {
+          CommandLine: "python .trellis/scripts/task.py finish",
+        },
+      },
+    });
+    const finishOut = execFileSync(
+      PYTHON_CMD,
+      [".trellis/scripts/task.py", "finish"],
+      { cwd: repoDir, encoding: "utf-8", env: { ...process.env, PYTHONIOENCODING: "utf-8" } },
+    );
+    expect(finishOut).toContain("Cleared current task");
+    expect(finishOut).toContain("Spec budget warning (>16 KB)");
+    expect(finishOut).toContain(".trellis/spec/backend/oversized-core.md");
+    expect(finishOut).not.toContain("large-ref.md");
+    expect(finishOut).not.toContain("index.md");
+    expect(finishOut).not.toContain("large-guide.md");
+  });
+
+  it("task.py finish stays silent when all core specs are <= 16 KB", () => {
+    const taskDir = path.join(repoDir, ".trellis", "tasks", "12-26-finish-clean");
+    fs.mkdirSync(taskDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(taskDir, "task.json"),
+      JSON.stringify({ id: "finish-clean", name: "finish-clean", status: "in_progress" }),
+      "utf-8",
+    );
+
+    const backendSpecDir = path.join(repoDir, ".trellis", "spec", "backend");
+    const refsDir = path.join(backendSpecDir, "references");
+    fs.mkdirSync(refsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(backendSpecDir, "slim-core.md"),
+      "# Slim Core\n" + "rule line\n".repeat(400),
+      "utf-8",
+    );
+    fs.writeFileSync(
+      path.join(refsDir, "big-ref.md"),
+      "# Big Ref\n" + "detail line\n".repeat(2000),
+      "utf-8",
+    );
+
+    runHook("hooks/inject-shell-session-context.py", path.join(repoDir, ".agent"), {
+      hookEventName: "PreToolUse",
+      conversationId: "conv-finish-clean",
+      rootConversationId: "conv-finish-clean",
+      cwd: repoDir,
+      toolCall: {
+        id: "cmd-start-2",
+        name: "run_command",
+        args: {
+          CommandLine:
+            "python .trellis/scripts/task.py start .trellis/tasks/12-26-finish-clean",
+        },
+      },
+    });
+    execFileSync(
+      PYTHON_CMD,
+      [".trellis/scripts/task.py", "start", ".trellis/tasks/12-26-finish-clean"],
+      { cwd: repoDir, encoding: "utf-8", env: { ...process.env, PYTHONIOENCODING: "utf-8" } },
+    );
+
+    runHook("hooks/inject-shell-session-context.py", path.join(repoDir, ".agent"), {
+      hookEventName: "PreToolUse",
+      conversationId: "conv-finish-clean",
+      rootConversationId: "conv-finish-clean",
+      cwd: repoDir,
+      toolCall: {
+        id: "cmd-finish-2",
+        name: "run_command",
+        args: {
+          CommandLine: "python .trellis/scripts/task.py finish",
+        },
+      },
+    });
+    const finishOut = execFileSync(
+      PYTHON_CMD,
+      [".trellis/scripts/task.py", "finish"],
+      { cwd: repoDir, encoding: "utf-8", env: { ...process.env, PYTHONIOENCODING: "utf-8" } },
+    );
+    expect(finishOut).toContain("Cleared current task");
+    expect(finishOut).not.toContain("Spec budget warning");
+  });
 });
