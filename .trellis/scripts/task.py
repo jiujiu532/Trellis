@@ -272,6 +272,54 @@ def cmd_start(args: argparse.Namespace) -> int:
         return 1
 
 
+SPEC_SIZE_WARN_BYTES = 16384
+
+
+def _warn_oversized_specs(
+    repo_root: Path, max_bytes: int = SPEC_SIZE_WARN_BYTES
+) -> None:
+    """Emit a non-blocking warning when any core spec exceeds max_bytes."""
+    spec_root = repo_root / DIR_WORKFLOW / "spec"
+    if not spec_root.is_dir():
+        return
+
+    oversized: list[tuple[str, int]] = []
+    try:
+        for layer_dir in sorted(spec_root.iterdir()):
+            if not layer_dir.is_dir() or layer_dir.name == "guides":
+                continue
+            for md_file in sorted(layer_dir.rglob("*.md")):
+                if md_file.name == "index.md":
+                    continue
+                rel_parts = md_file.relative_to(layer_dir).parts
+                if "references" in rel_parts:
+                    continue
+                try:
+                    size = md_file.stat().st_size
+                except OSError:
+                    continue
+                if size > max_bytes:
+                    rel_path = md_file.relative_to(repo_root).as_posix()
+                    oversized.append((rel_path, size))
+    except OSError:
+        return
+
+    if not oversized:
+        return
+
+    limit_kb = max_bytes // 1024
+    print(colored(f"⚠ Spec budget warning (>{limit_kb} KB):", Colors.YELLOW))
+    for rel_path, size in oversized:
+        size_kb = size / 1024.0
+        print(
+            colored(
+                f"  - {rel_path} ({size_kb:.1f} KB) -> split long scenarios/tables "
+                "into references/ and keep a top Reference Index",
+                Colors.YELLOW,
+            )
+        )
+
+
 def cmd_finish(args: argparse.Namespace) -> int:
     """Clear active task."""
     repo_root = get_repo_root()
@@ -290,6 +338,7 @@ def cmd_finish(args: argparse.Namespace) -> int:
 
     if task_json_path.is_file():
         run_task_hooks("after_finish", task_json_path, repo_root)
+    _warn_oversized_specs(repo_root)
     return 0
 
 

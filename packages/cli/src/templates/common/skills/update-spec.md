@@ -56,13 +56,22 @@ For triggered tasks, include all sections below:
 
 ```
 .trellis/spec/
-├── <layer>/           # Per-layer coding standards (e.g., backend/, frontend/, api/)
-│   ├── index.md       # Overview and links
-│   └── *.md           # Topic-specific guidelines
-└── guides/            # Thinking checklists (NOT coding specs!)
-    ├── index.md       # Guide index
-    └── *.md           # Topic-specific guides
+├── <layer>/             # Per-layer coding standards (e.g., backend/, frontend/, api/)
+│   ├── index.md         # Overview and links
+│   ├── *.md             # Core topic guidelines (keep <= 12 KB)
+│   └── references/      # Lossless deep-dive scenarios, large tables, per-module details (<= 20 KB each)
+└── guides/              # Thinking checklists (NOT coding specs!)
+    ├── index.md         # Guide index
+    └── *.md             # Topic-specific guides
 ```
+
+### File Size Budget & Reference Split (HARD RULE)
+
+To prevent spec bloat and subagent context truncation (both Claude Code 32 KB per-file cap and Antigravity 6 KB per-file / 28 KB total hook budget):
+
+- **Core spec budget (`<= 12 KB`)**: Keep `.trellis/spec/<layer>/*.md` focused on durable invariants, high-frequency contracts, anti-patterns, and a **top-level `## Reference Index`** table placed directly under the document title (so even a 6 KB hook preview immediately surfaces the full reference map).
+- **Mandatory split into `references/`**: Whenever you need to add a full 7-section `## Scenario:` walkthrough, a large field/error matrix, per-platform or single-phase migration details, or any edit that would push the core spec above **12 KB**, **do NOT append it to the core spec**. Write it into `.trellis/spec/<layer>/references/<topic>.md` (keep each reference doc `<= 20 KB`), and add only a 1-line summary + relative link in the core spec's top `## Reference Index` (plus `index.md` if appropriate).
+- **Zero broken paths**: Never delete or rename an existing core spec path. Keep the original filename in place with core rules and move verbose details verbatim into `references/`.
 
 ### CRITICAL: Code-Spec vs Guide - Know the Difference
 
@@ -111,10 +120,11 @@ Answer these questions:
 
 ### Step 3: Read the Target Code-Spec
 
-Before editing, read the current code-spec to:
+Before editing, read the current code-spec and check its byte size to:
 - Understand existing structure
 - Avoid duplicating content
 - Find the right section for your update
+- Decide whether detailed content belongs in `references/<topic>.md` (required if the core spec is already near/above **12 KB** or if adding a full 7-section `## Scenario:` / large contract table)
 
 ```bash
 cat .trellis/spec/<category>/<file>.md
@@ -128,7 +138,7 @@ Follow these principles:
 2. **Explain Why**: State the problem this prevents
 3. **Show Contracts**: Add signatures, payload fields, and error behavior
 4. **Show Code**: Add code snippets for key patterns
-5. **Keep it Short**: One concept per section
+5. **Keep Core Specs Slim (`<= 12 KB`)**: Put durable rules in the core spec and place verbose scenarios, large tables, or per-module appendices under `references/` with a link in the core spec's top `## Reference Index`
 
 ### Step 5: Update the Index (if needed)
 
