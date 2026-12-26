@@ -38,6 +38,8 @@ DIR_SHELL_TICKETS = "shell-tickets"
 SESSION_SUBCOMMANDS = {"start", "current", "finish"}
 TICKET_TTL_SECONDS = 30
 CONTEXT_IDENTITY_KEYS = (
+    "rootConversationId",
+    "root_conversation_id",
     "session_id",
     "sessionId",
     "sessionID",
@@ -84,6 +86,12 @@ def _resolve_trellis_root(hook_input: dict[str, Any]) -> Path | None:
     payload_cwd = _string_value(hook_input.get("cwd"))
     if payload_cwd:
         candidates.append(Path(payload_cwd))
+    ws_paths = hook_input.get("workspacePaths")
+    if isinstance(ws_paths, list):
+        for entry in ws_paths:
+            ws_str = _string_value(entry)
+            if ws_str:
+                candidates.append(Path(ws_str))
     try:
         candidates.append(Path(os.getcwd()))
     except OSError:
@@ -135,22 +143,41 @@ def _pending_shell_command(hook_input: dict[str, Any]) -> tuple[str, dict[str, A
         if command:
             return command, None
 
+    # Antigravity PreToolUse (run_command): command sits at toolCall.args.CommandLine.
+    tool_call = hook_input.get("toolCall")
+    if isinstance(tool_call, dict):
+        args = tool_call.get("args")
+        if isinstance(args, dict):
+            command = _string_value(args.get("CommandLine") or args.get("command"))
+            if command:
+                return command, {"decision": "allow"}
+
     return "", None
 
 
-def _host_platform_name() -> str | None:
+def _host_platform_name(hook_input: dict[str, Any] | None = None) -> str | None:
     """Name the host from the config directory this hook was installed into.
 
     Every platform puts its hooks under its own dotted directory
-    (`.cursor/hooks/`, `.factory/hooks/`, …), so the deepest dotted path
-    segment identifies the host without a table of platform names here. It
-    matters because the context key must agree with the one the platform's
-    other hooks compute — a ticket keyed differently would write a session
-    file no later hook ever reads.
+    (`.cursor/hooks/`, `.factory/hooks/`, `.agent/hooks/`, …), so resolving
+    `sys.argv[0]` first handles hosts (like Antigravity) that invoke hooks with
+    a relative command path (`hooks/inject-shell-session-context.py`).
     """
-    for part in reversed(Path(sys.argv[0]).parts):
+    try:
+        parts = Path(sys.argv[0]).resolve().parts
+    except OSError:
+        parts = Path(sys.argv[0]).parts
+    for part in reversed(parts):
         if part.startswith(".") and part not in (".", "..") and len(part) > 1:
-            return part[1:]
+            name = part[1:]
+            if name in ("agent", "agents"):
+                return "antigravity"
+            return name
+    if isinstance(hook_input, dict) and (
+        isinstance(hook_input.get("toolCall"), dict)
+        or "rootConversationId" in hook_input
+    ):
+        return "antigravity"
     return None
 
 
@@ -163,9 +190,18 @@ def _load_active_task_resolver(root: Path):
     return resolve_context_key
 
 
+_SHELL_OPERATORS = {";", "&", "&&", "|", "||", "(", ")", "<", ">", ">>"}
+
+
 def _extract_task_subcommands(command: str) -> list[dict[str, str]]:
     try:
-        tokens = shlex.split(command, posix=os.name != "nt")
+        lexer = shlex.shlex(
+            command,
+            posix=os.name != "nt",
+            punctuation_chars=True,
+        )
+        lexer.whitespace_split = True
+        tokens = list(lexer)
     except ValueError:
         return []
 
@@ -173,12 +209,14 @@ def _extract_task_subcommands(command: str) -> list[dict[str, str]]:
     for index, token in enumerate(tokens[:-1]):
         if Path(token.strip("\"'")).name != "task.py":
             continue
-        name = tokens[index + 1]
+        name = tokens[index + 1].strip("\"'")
         if name not in SESSION_SUBCOMMANDS:
             continue
         item = {"name": name}
         if name == "start" and index + 2 < len(tokens):
-            item["task_ref"] = tokens[index + 2]
+            task_ref = tokens[index + 2].strip("\"'")
+            if task_ref and task_ref not in _SHELL_OPERATORS:
+                item["task_ref"] = task_ref
         subcommands.append(item)
     return subcommands
 
@@ -226,7 +264,11 @@ def _write_ticket(
         # and subcommand — never on this field.
         "platform": platform_name,
         "context_key": context_key,
-        "conversation_id": _string_value(hook_input.get("conversation_id")),
+        "conversation_id": _string_value(
+            hook_input.get("rootConversationId")
+            or hook_input.get("conversationId")
+            or hook_input.get("conversation_id")
+        ),
         "session_id": _string_value(hook_input.get("session_id")),
         "generation_id": _string_value(hook_input.get("generation_id")),
         # The resolved project root, not the payload's cwd. The consumer
@@ -249,6 +291,11 @@ def _write_ticket(
     )
 
 
+def _emit_decision_response(response: dict[str, Any] | None) -> None:
+    if response is not None and "decision" in response:
+        print(json.dumps(response, ensure_ascii=False))
+
+
 def main() -> int:
     if os.environ.get("TRELLIS_HOOKS") == "0" or os.environ.get("TRELLIS_DISABLE_HOOKS") == "1":
         return 0
@@ -263,24 +310,29 @@ def main() -> int:
     command, response = _pending_shell_command(hook_input)
     subcommands = _extract_task_subcommands(command)
     if not subcommands:
+        _emit_decision_response(response)
         return 0
 
     root = _resolve_trellis_root(hook_input)
     if root is None:
+        _emit_decision_response(response)
         return 0
 
     if not _has_context_identity(hook_input):
+        _emit_decision_response(response)
         return 0
 
-    platform_name = _host_platform_name()
+    platform_name = _host_platform_name(hook_input)
     resolve_context_key = _load_active_task_resolver(root)
     context_key = resolve_context_key(hook_input, platform=platform_name)
     if not context_key:
+        _emit_decision_response(response)
         return 0
 
     try:
         _write_ticket(root, hook_input, context_key, command, platform_name, subcommands)
     except OSError:
+        _emit_decision_response(response)
         return 0
 
     if response is not None:

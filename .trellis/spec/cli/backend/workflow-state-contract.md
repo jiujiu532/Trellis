@@ -100,9 +100,10 @@ Both regexes MUST use the `\1` backreference variant — `[workflow-state:([A-Za
    schema validator will reject the payload. The shared hook detects the
    platform via `_detect_platform()` and emits the matching value:
 
-   | Detected platform | `hookEventName` value |
+   | Detected platform | `hookEventName` value / envelope |
    |---|---|
-   | gemini | `BeforeAgent` |
+   | gemini | `BeforeAgent` (`hookSpecificOutput`) |
+   | antigravity | `PreInvocation` (`injectSteps.systemMessage` protojson; gated on `invocationNum == 0`) |
    | all others (claude, cursor, codex, qoder, codebuddy, droid, copilot, kiro) | `UserPromptSubmit` |
 
    When adding a new hook-capable platform whose per-turn event name is not
@@ -342,10 +343,10 @@ rely on categorical breadcrumb invisibility inside sub-agents.
 | `inject-subagent-context` (`implement.jsonl`/`check.jsonl` + task artifact injection) | ❌ | ✅ | ❌ | ❌ |
 | Pull-based prelude (`shared.ts:buildPullBasedPrelude`) | N/A | N/A | ✅ | fallback |
 
-Hook-inject platforms: claude, cursor, codebuddy, droid, kiro (`agentSpawn`), opencode (JS plugin).
+Hook-inject platforms: claude, cursor, codebuddy, droid, kiro (`agentSpawn`), opencode (JS plugin), zcode, antigravity (`PreToolUse` on `invoke_subagent`).
 Pull-prelude platforms: codex, gemini, qoder, copilot.
 Extension-backed platforms: pi.
-Hookless: kilo, antigravity, devin.
+Hookless: kilo, devin.
 
 **Implication**: sub-agent-required guidance must still be propagated through
 `inject-subagent-context` for hook-inject platforms, `buildPullBasedPrelude` for

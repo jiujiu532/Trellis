@@ -140,6 +140,24 @@ describe("UserPromptSubmit hook wiring", () => {
     },
   ] as const;
 
+  it("antigravity hook config contains PreInvocation referencing inject-workflow-state.py", async () => {
+    const fs = await import("node:fs");
+    const { dirname, join } = await import("node:path");
+    const { fileURLToPath } = await import("node:url");
+    const __filename = fileURLToPath(import.meta.url);
+    const templatesRoot = join(dirname(__filename), "..", "src", "templates");
+    const raw = fs.readFileSync(
+      join(templatesRoot, "antigravity/hooks.json"),
+      "utf-8",
+    );
+    const parsed = JSON.parse(raw) as {
+      trellis?: Record<string, unknown>;
+    };
+    expect(parsed.trellis).toBeDefined();
+    expect(Object.keys(parsed.trellis ?? {})).toContain("PreInvocation");
+    expect(raw).toContain("inject-workflow-state.py");
+  });
+
   for (const { platform, path, event } of PLATFORM_HOOK_CONFIGS) {
     it(`${platform} hook config contains ${event} referencing inject-workflow-state.py`, async () => {
       const fs = await import("node:fs");

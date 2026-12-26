@@ -19,7 +19,7 @@ the broken state instead of the hook silently masking it.
 
 Which platforms register this hook is decided by SHARED_HOOKS_BY_PLATFORM
 in templates/shared-hooks/index.ts — currently Claude, Codex, Gemini,
-Qoder, Copilot, CodeBuddy, Droid, Kiro, Trae and ZCode. That table is the
+Antigravity, Qoder, Copilot, CodeBuddy, Droid, Kiro, Trae and ZCode. That table is the
 source of truth; each listed platform's collect<Platform>Templates() pulls
 this file into its template map through collectSharedHooks(), and a single
 writer puts that map on disk at init time. Kiro wires this via the CLI
@@ -36,9 +36,11 @@ misreporting the session as having no active task.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import queue
 import threading
@@ -101,6 +103,20 @@ def find_trellis_root(start: Path) -> Optional[Path]:
 def _detect_platform(input_data: dict) -> str | None:
     if isinstance(input_data.get("cursor_version"), str):
         return "cursor"
+    try:
+        script_parts = set(Path(sys.argv[0]).resolve().parts)
+    except OSError:
+        script_parts = set(Path(sys.argv[0]).parts)
+    # Detect Antigravity before foreign *_PROJECT_DIR env vars so lingering
+    # host env vars never coerce PreInvocation into non-protojson output.
+    if (
+        ".agent" in script_parts
+        or input_data.get("hookEventName") == "PreInvocation"
+        or "invocationNum" in input_data
+        or "rootConversationId" in input_data
+        or "antigravity" in str(input_data.get("artifactDirectoryPath", "")).lower()
+    ):
+        return "antigravity"
     # CLAUDE_PROJECT_DIR is a compatibility alias that several hosts set
     # alongside their own variable — CodeBuddy, ZCode and Trae all do. It must
     # therefore be checked LAST, or every one of them is detected as claude and
@@ -125,7 +141,6 @@ def _detect_platform(input_data: dict) -> str | None:
     for env_name, platform in env_map.items():
         if os.environ.get(env_name):
             return platform
-    script_parts = set(Path(sys.argv[0]).parts)
     if ".claude" in script_parts:
         return "claude"
     if ".cursor" in script_parts:
@@ -417,33 +432,181 @@ def _load_hook_input() -> dict:
     return data if isinstance(data, dict) else {}
 
 
+ANTIGRAVITY_REFRESH_INTERVAL = 6
+
+
+def _git_current_branch(root: Path) -> str:
+    try:
+        result = subprocess.run(
+            ["git", "branch", "--show-current"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2,
+            cwd=str(root),
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError, PermissionError, OSError):
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def _build_antigravity_handoff_block(root: Path, input_data: dict) -> str:
+    """Build an optional non-binding handoff block for unfinished tasks on this branch."""
+    scripts_dir = root / ".trellis" / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    try:
+        from common.active_task import (  # type: ignore[import-not-found]
+            format_branch_handoff_hint,
+            resolve_context_key,
+        )
+
+        branch = _git_current_branch(root)
+        context_key = resolve_context_key(input_data, platform="antigravity")
+        hint = format_branch_handoff_hint(
+            root,
+            branch,
+            exclude_context_key=context_key,
+            python_cmd="python3",
+        )
+        if not hint:
+            return ""
+        return f"<handoff-candidates>\n{hint}\n</handoff-candidates>"
+    except Exception:
+        return ""  # Optional handoff lookup; never block PreInvocation.
+
+
+def _should_emit_antigravity_breadcrumb(
+    data: dict,
+    root: Path,
+    breadcrumb: str,
+    *,
+    refresh_interval: int = ANTIGRAVITY_REFRESH_INTERVAL,
+) -> bool:
+    """Deduplicate persisted Antigravity systemMessage steps across turns.
+
+    Antigravity keeps injected `systemMessage` steps in conversation history.
+    Emit immediately whenever the breadcrumb content changes (task/status/branch
+    handoff changed); while unchanged, refresh once every `refresh_interval`
+    user turns to prevent drift without bloating long sessions.
+    """
+    # Dedup tracks THIS conversation's history (subagents have their own
+    # empty history), so prefer `conversationId` over `rootConversationId`.
+    conv_id = data.get("conversationId") or data.get("rootConversationId")
+    if not isinstance(conv_id, str) or not conv_id.strip():
+        return True
+    conv_key = conv_id.strip()
+
+    artifact_dir = data.get("artifactDirectoryPath")
+    if isinstance(artifact_dir, str) and artifact_dir.strip():
+        state_path = Path(artifact_dir.strip()) / "scratch" / ".trellis_hook_state.json"
+    else:
+        state_path = root / ".trellis" / ".runtime" / "agy-hook-state.json"
+
+    digest = hashlib.sha256(breadcrumb.encode("utf-8")).hexdigest()[:16]
+    state: dict = {}
+    if state_path.is_file():
+        try:
+            loaded = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                state = loaded
+        except (json.JSONDecodeError, OSError):
+            state = {}
+
+    entry = state.get(conv_key)
+    if not isinstance(entry, dict):
+        entry = {}
+
+    prev_hash = entry.get("hash")
+    prev_skipped = entry.get("skipped_turns", 0)
+    if not isinstance(prev_skipped, int) or prev_skipped < 0:
+        prev_skipped = 0
+
+    if prev_hash != digest or prev_skipped + 1 >= refresh_interval:
+        should_emit = True
+        new_skipped = 0
+    else:
+        should_emit = False
+        new_skipped = prev_skipped + 1
+
+    # Refresh insertion order so active conversations survive LRU eviction.
+    state.pop(conv_key, None)
+    state[conv_key] = {"hash": digest, "skipped_turns": new_skipped}
+    # Keep state file bounded to the most recent 64 conversations.
+    if len(state) > 64:
+        for stale_key in list(state.keys())[:-64]:
+            state.pop(stale_key, None)
+    try:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass  # Best-effort dedup persistence; keep hook non-fatal.
+
+    return should_emit
+
+
 def main() -> int:
     if os.environ.get("TRELLIS_HOOKS") == "0" or os.environ.get("TRELLIS_DISABLE_HOOKS") == "1":
         return 0
 
     data = _load_hook_input()
+    platform = _detect_platform(data)
 
-    cwd_str = data.get("cwd") or os.getcwd()
-    cwd = Path(cwd_str)
+    # Antigravity PreInvocation fires before EVERY model call in a turn
+    # (invocationNum=0 on user message, then 1, 2, ... after each tool call).
+    # Gate on invocationNum == 0 so tool loops stay silent and fast.
+    if platform == "antigravity":
+        inv_num = data.get("invocationNum")
+        if (
+            inv_num is not None
+            and not isinstance(inv_num, bool)
+            and str(inv_num).strip() not in ("", "0")
+        ):
+            print("{}")
+            return 0
 
-    root = find_trellis_root(cwd)
+    candidates: list[Path] = []
+    cwd_str = data.get("cwd")
+    if isinstance(cwd_str, str) and cwd_str.strip():
+        candidates.append(Path(cwd_str))
+    ws_paths = data.get("workspacePaths")
+    if isinstance(ws_paths, list):
+        for entry in ws_paths:
+            if isinstance(entry, str) and entry.strip():
+                candidates.append(Path(entry))
+    candidates.append(Path(os.getcwd()))
+
+    root = None
+    for candidate in candidates:
+        root = find_trellis_root(candidate)
+        if root is not None:
+            break
     if root is None:
+        if platform == "antigravity":
+            print("{}")
         return 0  # not a Trellis project
 
     config = _read_trellis_config(root)
-    if prompt_has_skip_keyword(data.get("prompt", ""), _resolve_skip_keyword(config)):
+    prompt_text = data.get("prompt") or data.get("lastUserInput") or ""
+    if prompt_has_skip_keyword(prompt_text, _resolve_skip_keyword(config)):
+        if platform == "antigravity":
+            print("{}")
         return 0  # user opted out of the per-turn breadcrumb for this turn
 
     templates = load_breadcrumbs(root)
-    platform = _detect_platform(data)
     task = get_active_task(root, data)
     if task is None:
         # No active task — still emit a breadcrumb nudging AI toward
-        # trellis-brainstorm + task.py create when user describes real work.
+        # triage / task creation consent when user describes real work.
         no_task_key = resolve_breadcrumb_key("no_task", platform, config)
         breadcrumb = build_breadcrumb(
             None, "no_task", templates, breadcrumb_key=no_task_key
         )
+        if platform == "antigravity":
+            handoff_block = _build_antigravity_handoff_block(root, data)
+            if handoff_block:
+                breadcrumb = f"{breadcrumb}\n\n{handoff_block}"
     else:
         task_id, status, source = task
         status_key = resolve_breadcrumb_key(status, platform, config)
@@ -465,6 +628,25 @@ def main() -> int:
     # hookSpecificOutput JSON path below unchanged.
     if platform == "kiro":
         print(breadcrumb)
+        return 0
+
+    # Antigravity PreInvocation uses strict protojson `injectSteps` with a
+    # nested `systemMessage` object, plus cross-turn dedup to avoid filling
+    # the context window on long conversations.
+    if platform == "antigravity":
+        if not _should_emit_antigravity_breadcrumb(data, root, breadcrumb):
+            print("{}")
+            return 0
+        ag_output = {
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": breadcrumb,
+                    }
+                }
+            ]
+        }
+        print(json.dumps(ag_output, ensure_ascii=False))
         return 0
 
     # Gemini CLI 0.40.x rejects "UserPromptSubmit" — its per-turn event is

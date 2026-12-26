@@ -2200,6 +2200,12 @@ export async function update(options: UpdateOptions): Promise<void> {
     );
   }
 
+  // Snapshot legacy Antigravity `start.md` hash BEFORE orphan pruning deletes it
+  // from `.template-hashes.json` (since `start.md` is no longer emitted once
+  // `.agent/hooks.json` provides `SessionStart`).
+  const legacyAgStart = ".agent/workflows/start.md";
+  const prePruneLegacyAgStartHash = hashes[legacyAgStart];
+
   // Self-heal poisoned manifests: prune entries that no current platform
   // configurator owns. This silently removes user-owned paths that early
   // buggy versions of `trellis init` over-hashed (e.g. .codex/sessions/*).
@@ -2212,6 +2218,7 @@ export async function update(options: UpdateOptions): Promise<void> {
       cwd,
       [...configuredPlatforms],
       hashes,
+      { persist: !options.dryRun },
     );
     if (prune.pruned.length > 0) {
       console.log(
@@ -2260,6 +2267,42 @@ export async function update(options: UpdateOptions): Promise<void> {
     new Set(templates.keys()),
     breakingBypass,
   );
+
+  // Antigravity upgrade cleanup: once `.agent/hooks.json` (SessionStart) is
+  // installed, the legacy frontmatter-less `.agent/workflows/start.md` is
+  // redundant and triggers parse warnings in Antigravity 1.6.x+. Remove it
+  // safely ONLY when its recorded pre-prune manifest hash matches disk verbatim.
+  if (
+    templates.has(".agent/hooks.json") &&
+    !templates.has(legacyAgStart) &&
+    !safeFileDeletes.some((c) => c.item.from === legacyAgStart)
+  ) {
+    const legacyFullPath = path.join(cwd, legacyAgStart);
+    const isSkipped =
+      !breakingBypass &&
+      skipPaths.some(
+        (skip) =>
+          legacyAgStart === skip ||
+          legacyAgStart.startsWith(skip.endsWith("/") ? skip : skip + "/"),
+      );
+    if (fs.existsSync(legacyFullPath) && !isSkipped) {
+      const content = fs.readFileSync(legacyFullPath, "utf-8");
+      const currentHash = computeHash(content);
+      const isPristineLegacy =
+        prePruneLegacyAgStartHash !== undefined &&
+        prePruneLegacyAgStartHash === currentHash;
+      safeFileDeletes.push({
+        item: {
+          type: "safe-file-delete",
+          from: legacyAgStart,
+          description:
+            "Antigravity: remove legacy start.md superseded by SessionStart hook",
+        },
+        action: isPristineLegacy ? "delete" : "skip-modified",
+      });
+    }
+  }
+
   const hasSafeDeletes =
     safeFileDeletes.filter((c) => c.action === "delete").length > 0;
 

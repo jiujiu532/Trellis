@@ -122,6 +122,19 @@ const PLATFORM_HOOK_CONFIGS = [
     userPromptTimeoutField: "timeout",
     unit: "s",
   },
+  {
+    // Antigravity hooks.json uses top-level named hook map (`trellis.{Event}`)
+    // with flat handler arrays for SessionStart and PreInvocation.
+    platform: "antigravity",
+    path: "antigravity/hooks.json",
+    schema: "flat",
+    rootKey: "trellis",
+    sessionStartEvent: "SessionStart",
+    sessionStartTimeoutField: "timeout",
+    userPromptEvent: "PreInvocation",
+    userPromptTimeoutField: "timeout",
+    unit: "s",
+  },
 ] as const;
 
 /**
@@ -161,9 +174,12 @@ describe("hook-timeouts: default timeouts survive Windows Python cold start (iss
   for (const cfg of PLATFORM_HOOK_CONFIGS) {
     describe(cfg.platform, () => {
       const raw = readFileSync(join(TEMPLATES_ROOT, cfg.path), "utf-8");
-      const parsed = JSON.parse(raw) as {
-        hooks?: Record<string, unknown>;
-      };
+      const parsed = JSON.parse(raw) as Record<
+        string,
+        Record<string, unknown> | undefined
+      >;
+      const eventContainer =
+        parsed["rootKey" in cfg ? cfg.rootKey : "hooks"] ?? {};
 
       if (cfg.sessionStartEvent !== null) {
         it(`SessionStart timeout >= ${MIN_SESSION_START_S}${cfg.unit}`, () => {
@@ -171,7 +187,7 @@ describe("hook-timeouts: default timeouts survive Windows Python cold start (iss
             cfg.unit === "ms"
               ? MIN_SESSION_START_S * 1000
               : MIN_SESSION_START_S;
-          const events = parsed.hooks?.[cfg.sessionStartEvent];
+          const events = eventContainer[cfg.sessionStartEvent];
           const hooks = extractHookEntries(events, cfg.schema);
           expect(hooks.length).toBeGreaterThan(0);
           for (const hook of hooks) {
@@ -186,7 +202,7 @@ describe("hook-timeouts: default timeouts survive Windows Python cold start (iss
         it(`${cfg.userPromptEvent} (inject-workflow-state) timeout >= ${MIN_USER_PROMPT_S}${cfg.unit}`, () => {
           const min =
             cfg.unit === "ms" ? MIN_USER_PROMPT_S * 1000 : MIN_USER_PROMPT_S;
-          const events = parsed.hooks?.[cfg.userPromptEvent];
+          const events = eventContainer[cfg.userPromptEvent];
           const hooks = extractHookEntries(events, cfg.schema);
           expect(hooks.length).toBeGreaterThan(0);
           for (const hook of hooks) {

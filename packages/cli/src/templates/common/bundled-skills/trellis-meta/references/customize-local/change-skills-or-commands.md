@@ -90,7 +90,8 @@ If a command only repeats workflow rules, prefer making it reference/read `.trel
 | Pi Agent | `.agents/skills/` |
 | Reasonix | `.reasonix/skills/` (no separate commands dir; slash commands built into the platform) |
 | ZCode | `.zcode/skills/`, `.zcode/commands/` |
-| Kilo / Antigravity / Devin | workflows + skills |
+| Antigravity | `.agent/skills/`, `.agent/workflows/` |
+| Kilo / Devin | workflows + skills |
 
 Every directory above is a deploy target for the four bundled skills. Each platform receives a full copy on `trellis init` and refresh on `trellis update`; nothing has to be wired by hand.
 

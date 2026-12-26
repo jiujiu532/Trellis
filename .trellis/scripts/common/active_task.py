@@ -36,7 +36,13 @@ SHELL_TICKET_TTL_SECONDS = 30
 TASK_SESSION_COMMANDS = {"start", "current", "finish"}
 
 _SESSION_KEYS = ("session_id", "sessionId", "sessionID")
-_CONVERSATION_KEYS = ("conversation_id", "conversationId", "conversationID")
+_CONVERSATION_KEYS = (
+    "rootConversationId",
+    "root_conversation_id",
+    "conversation_id",
+    "conversationId",
+    "conversationID",
+)
 _TRANSCRIPT_KEYS = ("transcript_path", "transcriptPath", "transcript")
 _NESTED_KEYS = ("input", "properties", "event", "hook_input", "hookInput")
 _KNOWN_PLATFORMS = {
@@ -45,6 +51,7 @@ _KNOWN_PLATFORMS = {
     "cursor",
     "opencode",
     "gemini",
+    "antigravity",
     "droid",
     "qoder",
     "codebuddy",
@@ -157,6 +164,9 @@ _CONTEXT_KEY_PLATFORM_ALIASES = {
     # platform after the directory it was installed in reports "factory". Its
     # sibling hooks report "droid". One runtime filename either way.
     "factory": "droid",
+    # Antigravity installs workspace hooks under `.agent/` (or `.agents/`).
+    "agent": "antigravity",
+    "agents": "antigravity",
 }
 
 
@@ -801,6 +811,164 @@ def clear_task_from_sessions(task_path: str, repo_root: Path) -> int:
             cleared += 1
 
     return cleared
+
+
+def get_branch_handoff_candidates(
+    repo_root: Path,
+    branch: str | None,
+    *,
+    exclude_context_key: str | None = None,
+    max_tasks: int = 5,
+) -> dict[str, Any]:
+    """Read-only lookup of unfinished tasks on `branch` plus the latest other session.
+
+    Used to surface safe cross-platform handoff hints (e.g. Claude Code ->
+    Antigravity) without auto-binding any session pointer (PR #608 invariant).
+    """
+    clean_branch = _string_value(branch)
+    if clean_branch in (None, "(detached)", "HEAD"):
+        clean_branch = None
+
+    branch_tasks: list[dict[str, str]] = []
+    branch_task_dirs: set[str] = set()
+    branch_parents: set[str] = set()
+
+    tasks_dir = repo_root / DIR_WORKFLOW / DIR_TASKS
+    if clean_branch and tasks_dir.is_dir():
+        for entry in sorted(tasks_dir.iterdir()):
+            if not entry.is_dir() or entry.name == "archive":
+                continue
+            task_data = _read_json(entry / "task.json")
+            if not task_data:
+                continue
+            status = _string_value(task_data.get("status")) or ""
+            if status not in ("in_progress", "planning"):
+                continue
+            task_branch = _string_value(task_data.get("branch"))
+            if task_branch != clean_branch:
+                continue
+            rel_dir = f"{DIR_WORKFLOW}/{DIR_TASKS}/{entry.name}"
+            branch_task_dirs.add(rel_dir)
+            parent_name = _string_value(task_data.get("parent"))
+            if parent_name:
+                branch_parents.add(f"{DIR_WORKFLOW}/{DIR_TASKS}/{parent_name}")
+            branch_tasks.append(
+                {
+                    "dir": rel_dir,
+                    "title": _string_value(task_data.get("title")) or entry.name,
+                    "status": status,
+                    "parent": parent_name or "",
+                }
+            )
+
+    # Sort in_progress ahead of planning so actionable tasks appear first.
+    branch_tasks.sort(key=lambda item: (0 if item["status"] == "in_progress" else 1, item["dir"]))
+    total_branch_tasks = len(branch_tasks)
+    visible_tasks = branch_tasks[:max_tasks]
+
+    # Inspect the latest active session from another window/platform (e.g. Claude)
+    # when it points to a task on this branch or a parent of a task on this branch.
+    recent_session: dict[str, str] | None = None
+    sessions_dir = _runtime_sessions_dir(repo_root)
+    if sessions_dir.is_dir():
+        candidates: list[tuple[str, float, dict[str, str]]] = []
+        for session_path in sessions_dir.glob("*.json"):
+            if exclude_context_key and session_path.stem == exclude_context_key:
+                continue
+            ctx = _read_json(session_path)
+            if not ctx:
+                continue
+            task_ref = _string_value(ctx.get("current_task"))
+            if not task_ref:
+                continue
+            canonical = _canonical_task_ref(task_ref, repo_root)
+            if not canonical:
+                continue
+            task_json = _read_json(repo_root / canonical / "task.json")
+            if not task_json:
+                continue
+            task_status = _string_value(task_json.get("status")) or ""
+            if task_status not in ("in_progress", "planning"):
+                continue
+            if clean_branch:
+                task_branch = _string_value(task_json.get("branch"))
+                in_scope = (
+                    canonical in branch_task_dirs
+                    or canonical in branch_parents
+                    or task_branch == clean_branch
+                )
+                if not in_scope:
+                    continue
+            else:
+                # Without a branch match, only surface nothing to avoid cross-branch noise.
+                continue
+            platform_name = _string_value(ctx.get("platform")) or session_path.stem.split("_", 1)[0]
+            last_seen = _string_value(ctx.get("last_seen_at")) or ""
+            try:
+                mtime = session_path.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            candidates.append(
+                (
+                    last_seen,
+                    mtime,
+                    {
+                        "platform": platform_name,
+                        "task_dir": canonical,
+                        "title": _string_value(task_json.get("title")) or Path(canonical).name,
+                        "status": task_status,
+                        "last_seen_at": last_seen,
+                    },
+                )
+            )
+        if candidates:
+            candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            recent_session = candidates[0][2]
+
+    return {
+        "branch": clean_branch,
+        "branch_tasks": visible_tasks,
+        "total_branch_tasks": total_branch_tasks,
+        "recent_session": recent_session,
+    }
+
+
+def format_branch_handoff_hint(
+    repo_root: Path,
+    branch: str | None,
+    *,
+    exclude_context_key: str | None = None,
+    python_cmd: str = "python3",
+) -> str:
+    """Format a concise, non-binding cross-platform handoff hint for `no_task` turns."""
+    info = get_branch_handoff_candidates(
+        repo_root,
+        branch,
+        exclude_context_key=exclude_context_key,
+    )
+    tasks: list[dict[str, str]] = info["branch_tasks"]
+    recent: dict[str, str] | None = info["recent_session"]
+    if not tasks and not recent:
+        return ""
+
+    branch_label = info["branch"] or "(current branch)"
+    lines = [f"Handoff candidates on branch `{branch_label}` (not auto-bound):"]
+    for item in tasks:
+        parent_suffix = f", parent={item['parent']}" if item.get("parent") else ""
+        lines.append(
+            f"- `{item['dir']}` ({item['status']}{parent_suffix}): {item['title']}"
+        )
+    overflow = info["total_branch_tasks"] - len(tasks)
+    if overflow > 0:
+        lines.append(f"- ...and {overflow} more task(s) on this branch.")
+    if recent:
+        lines.append(
+            f"Recent {recent['platform']} session: `{recent['task_dir']}` ({recent['status']})."
+        )
+    lines.append(
+        f"If continuing one of these tasks, claim it explicitly with `{python_cmd} ./.trellis/scripts/task.py start <task-dir>`."
+    )
+    return "\n".join(lines)
 
 
 def repoint_task_in_sessions(old_path: str, new_path: str, repo_root: Path) -> int:

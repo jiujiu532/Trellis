@@ -642,12 +642,16 @@ describe("configurePlatform", () => {
     }
   });
 
-  it("configurePlatform('antigravity') creates .agent/workflows directory", async () => {
+  it("configurePlatform('antigravity') creates .agent workflows, skills, agents, and hooks", async () => {
     await configurePlatform("antigravity", tmpDir);
     expect(fs.existsSync(path.join(tmpDir, ".agent", "workflows"))).toBe(true);
+    expect(fs.existsSync(path.join(tmpDir, ".agent", "skills"))).toBe(true);
+    expect(fs.existsSync(path.join(tmpDir, ".agent", "agents"))).toBe(true);
+    expect(fs.existsSync(path.join(tmpDir, ".agent", "hooks"))).toBe(true);
+    expect(fs.existsSync(path.join(tmpDir, ".agent", "hooks.json"))).toBe(true);
   });
 
-  it("configurePlatform('antigravity') writes all workflow templates from common source", async () => {
+  it("configurePlatform('antigravity') writes frontmatter workflows, custom subagents, and lifecycle hooks", async () => {
     await configurePlatform("antigravity", tmpDir);
 
     const expected = resolveCommands(AI_TOOLS.antigravity.templateContext);
@@ -658,13 +662,41 @@ describe("configurePlatform", () => {
       .map((entry) => entry.name.replace(/\.md$/, ""))
       .sort();
 
+    // agentCapable && hasHooks -> start.md is filtered out (replaced by SessionStart hook)
     expect(actualNames).toEqual(expected.map((c) => c.name).sort());
+    expect(actualNames).not.toContain("start");
 
     for (const cmd of expected) {
       const workflowPath = path.join(workflowsRoot, `${cmd.name}.md`);
       expect(fs.existsSync(workflowPath)).toBe(true);
-      expect(fs.readFileSync(workflowPath, "utf-8")).toBe(cmd.content);
+      const wfContent = fs.readFileSync(workflowPath, "utf-8");
+      expect(wfContent.startsWith("---\n")).toBe(true);
+      expect(wfContent).toContain(`name: ${cmd.name}\n`);
+      expect(wfContent).toContain(cmd.content);
     }
+
+    // Custom subagents (model: inherit, subagent: true, mainAgent: false)
+    for (const role of [
+      "trellis-research",
+      "trellis-implement",
+      "trellis-check",
+    ]) {
+      const agentPath = path.join(tmpDir, ".agent", "agents", `${role}.md`);
+      expect(fs.existsSync(agentPath)).toBe(true);
+      const agentContent = fs.readFileSync(agentPath, "utf-8");
+      expect(agentContent).toContain(`name: ${role}`);
+      expect(agentContent).toContain("model: inherit");
+      expect(agentContent).toContain("subagent: true");
+    }
+
+    // Hooks config uses relative paths under `.agent/`
+    const hooksConfig = JSON.parse(
+      fs.readFileSync(path.join(tmpDir, ".agent", "hooks.json"), "utf-8"),
+    ) as { trellis: Record<string, unknown> };
+    expect(hooksConfig.trellis).toHaveProperty("SessionStart");
+    expect(hooksConfig.trellis).toHaveProperty("PreInvocation");
+    expect(hooksConfig.trellis).toHaveProperty("PreToolUse");
+    expect(hooksConfig.trellis).not.toHaveProperty("Stop");
   });
 
   it("configurePlatform('devin') creates .devin/workflows directory", async () => {
